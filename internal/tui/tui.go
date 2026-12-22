@@ -26,9 +26,23 @@ type model struct {
 	torrents      []*torrentModel
 	form          *huh.Form
 	styles        func(bool) *Styles
+	cachedStyles  *Styles
+	styleIsDark   bool
 	hasDarkBg     bool
 	width         int
 	height        int
+}
+
+// stylesFor returns cached lipgloss styles, rebuilding them only when the
+// terminal background changes. Building a full Styles struct on every Update
+// and View call was a significant source of CPU churn. Only call this on the
+// goroutine that owns the model (Update); View reads the styles directly.
+func (m *model) stylesFor(hasDark bool) *Styles {
+	if m.cachedStyles == nil || m.styleIsDark != hasDark {
+		m.cachedStyles = m.styles(hasDark)
+		m.styleIsDark = hasDark
+	}
+	return m.cachedStyles
 }
 
 type torrentModel struct {
@@ -126,6 +140,7 @@ func (s *Styles) blurredButton(str string) string {
 
 func initModel() model {
 	m := model{styles: NewStyles}
+	m.stylesFor(false)
 
 	m.choices = []string{"downloads", "new", "magnet", "exit"}
 	m.menuIndex = 1
@@ -204,10 +219,11 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	styles := m.styles(m.hasDarkBg)
+	styles := m.stylesFor(m.hasDarkBg)
 	switch msg := msg.(type) {
 	case tea.BackgroundColorMsg:
 		m.hasDarkBg = msg.IsDark()
+		m.stylesFor(m.hasDarkBg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -279,7 +295,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) View() tea.View {
-	styles := m.styles(m.hasDarkBg)
+	// View may run outside Update; read the cached styles without mutating.
+	styles := m.cachedStyles
+	if styles == nil || m.styleIsDark != m.hasDarkBg {
+		styles = m.styles(m.hasDarkBg)
+	}
 
 	addButton := styles.blurredButton("Add Torrent")
 	magnetButton := styles.blurredButton("Add Magnet Link")
@@ -491,7 +511,11 @@ func (t *torrentModel) progressView() string {
 }
 
 func (t *torrentModel) torrentView(m model, i int) string {
-	styles := m.styles(m.hasDarkBg)
+	// Same rule as model.View: don't mutate the style cache here.
+	styles := m.cachedStyles
+	if styles == nil || m.styleIsDark != m.hasDarkBg {
+		styles = m.styles(m.hasDarkBg)
+	}
 	var button string
 	var view string
 	var buttonName string

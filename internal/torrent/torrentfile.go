@@ -49,7 +49,7 @@ func OpenTorrent(filePath string, downloadPath string, program *tea.Program, id 
 		if err != nil {
 			return nil, err
 		}
-		session, err = newSessionFromFile(tf)
+		session, err = newSession(tf)
 		if err != nil {
 			return nil, err
 		}

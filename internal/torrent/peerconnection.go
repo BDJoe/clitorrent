@@ -4,28 +4,46 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// maxBlocksInFlight is the buffer size for a peer's block channel. It exceeds
+// the maximum request backlog so in-flight blocks are never dropped in normal
+// operation.
+const maxBlocksInFlight = 16
+
 // A PeerConnection is a TCP connection with a peer
 type PeerConnection struct {
+	// mx guards peerBitfield and extension/metadata state, which are written
+	// on the session goroutine and read on download goroutines.
+	mx             sync.Mutex
 	Conn           net.Conn
-	AmChoked       bool
 	PeerChoked     bool
 	AmInterested   bool
 	PeerInterested bool
-	PeerBitfield   Bitfield
-	Extension
-	Metadata
-	InfoHash   [20]byte
-	PeerID     [20]byte
-	Address    Peer
-	PieceState *pieceProgress
+	peerBitfield   Bitfield
+
+	blockChan    chan *Message // routes piece blocks to the downloading goroutine
+	writeMu      sync.Mutex    // serializes writes so messages can't interleave
+	amChoked     atomic.Bool
+	dead         atomic.Bool
+	supported    map[string]int
+	metadataSize int
+	meta         *metadataState
+
+	InfoHash [20]byte
+	PeerID   [20]byte
+	Address  Peer
 }
 
 type PeerMessage struct {
 	peer    *PeerConnection
 	message *Message
+	// dead marks the final message from a peer listener after the connection
+	// failed, as opposed to a keep-alive (nil message, dead false).
+	dead bool
 }
 
 func (c *PeerConnection) completeHandshake(peerID [20]byte) error {
@@ -94,7 +112,7 @@ func (c *PeerConnection) recvBitfield() error {
 		err := fmt.Errorf("Expected bitfield but got ID %d", msg.ID)
 		return err
 	}
-	c.PeerBitfield = msg.Payload
+	c.setPeerBitfield(msg.Payload)
 
 	return nil
 }
@@ -109,13 +127,14 @@ func newClient(peer Peer, infoHash [20]byte, peerID [20]byte, bitfield *Bitfield
 
 	client := PeerConnection{
 		Conn:           conn,
-		AmChoked:       true,
 		PeerChoked:     true,
 		AmInterested:   false,
 		PeerInterested: false,
 		InfoHash:       infoHash,
 		Address:        peer,
+		blockChan:      make(chan *Message, maxBlocksInFlight),
 	}
+	client.amChoked.Store(true)
 
 	err = client.completeHandshake(peerID)
 	if err != nil {
@@ -266,18 +285,109 @@ func (c *PeerConnection) HandleExtension(msg *Message) error {
 	return nil
 }
 
-func (c *PeerConnection) peerListener(msgChan chan PeerMessage) {
+// peerListener reads messages from the connection and forwards them to the
+// session loop. It exits as soon as the session shuts down instead of leaking
+// on a send to a channel nobody reads anymore. The final message marks the
+// connection dead so the session can free the peer slot.
+func (c *PeerConnection) peerListener(stop <-chan struct{}, msgChan chan PeerMessage) {
 	for {
-		if c == nil || c.Conn == nil {
-			return
-		}
 		msg, err := c.Read()
 		if err != nil {
 			break
 		}
-		msgChan <- PeerMessage{c, msg}
+		select {
+		case msgChan <- PeerMessage{peer: c, message: msg}:
+		case <-stop:
+			return
+		}
 	}
-	msgChan <- PeerMessage{c, nil}
+	select {
+	case msgChan <- PeerMessage{peer: c, dead: true}:
+	case <-stop:
+	}
+}
+
+func (c *PeerConnection) markDead() {
+	c.dead.Store(true)
+}
+
+func (c *PeerConnection) isDead() bool {
+	return c.dead.Load()
+}
+
+// AmChoked reports whether the peer is currently choking us. It is set on the
+// session goroutine and read on download goroutines, so it is atomic.
+func (c *PeerConnection) AmChoked() bool {
+	return c.amChoked.Load()
+}
+
+func (c *PeerConnection) setAmChoked(v bool) {
+	c.amChoked.Store(v)
+}
+
+// queueBlock forwards a piece block to the downloading goroutine. If the
+// buffer is full (peer sending more than requested), the block is dropped and
+// the piece will time out and be retried elsewhere.
+func (c *PeerConnection) queueBlock(msg *Message) {
+	select {
+	case c.blockChan <- msg:
+	default:
+	}
+}
+
+// drainBlocks discards any buffered blocks left over from a previous,
+// abandoned piece attempt.
+func (c *PeerConnection) drainBlocks() {
+	for {
+		select {
+		case <-c.blockChan:
+		default:
+			return
+		}
+	}
+}
+
+func (c *PeerConnection) hasPiece(index int) bool {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	return c.peerBitfield.HasPiece(index)
+}
+
+func (c *PeerConnection) setPeerBitfield(bf Bitfield) {
+	c.mx.Lock()
+	c.peerBitfield = bf
+	c.mx.Unlock()
+}
+
+func (c *PeerConnection) extensionsKnown() bool {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	return c.supported != nil
+}
+
+func (c *PeerConnection) extensionID(ext string) (int, bool) {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	id, ok := c.supported[ext]
+	return id, ok
+}
+
+func (c *PeerConnection) reportedMetadataSize() int {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	return c.metadataSize
+}
+
+func (c *PeerConnection) setExtensionHandshake(m map[string]int, size int) {
+	c.mx.Lock()
+	defer c.mx.Unlock()
+	if c.supported == nil {
+		c.supported = make(map[string]int, len(m))
+	}
+	for ext, id := range m {
+		c.supported[ext] = id
+	}
+	c.metadataSize = size
 }
 
 func (c *PeerConnection) SendPiece(msg *Message) error {

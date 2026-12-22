@@ -204,21 +204,20 @@ func parseCacheFile(data []byte) (*Session, error) {
 	tracker := TrackerInfo{Announce: cacheFile.TrackerInfo.Announce, AnnounceList: cacheFile.TrackerInfo.AnnounceList, InfoHash: cacheFile.TrackerInfo.InfoHash, Length: cacheFile.TrackerInfo.Length}
 	bf := newBitfield(len(cacheFile.PieceHashes))
 	session := Session{
-		TrackerInfo:  tracker,
-		closeChan:    make(chan struct{}),
-		Seeders:      cacheFile.Seeders,
-		Leechers:     cacheFile.Leechers,
-		PeerID:       cacheFile.PeerID,
-		PieceHashes:  cacheFile.PieceHashes,
-		PieceLength:  cacheFile.PieceLength,
-		Length:       cacheFile.Length,
-		Name:         cacheFile.Name,
-		bitfield:     bf,
-		Files:        files,
-		Path:         cacheFile.Path,
-		isMagnet:     false,
-		haveMetadata: true,
+		TrackerInfo: tracker,
+		Seeders:     cacheFile.Seeders,
+		Leechers:    cacheFile.Leechers,
+		PeerID:      cacheFile.PeerID,
+		Name:        cacheFile.Name,
+		Files:       files,
+		Path:        cacheFile.Path,
 	}
+	session.PieceHashes = cacheFile.PieceHashes
+	session.PieceLength = cacheFile.PieceLength
+	session.Length = cacheFile.Length
+	session.bitfield = bf
+	session.isMagnet = false
+	session.haveMetadata.Store(true)
 	return &session, nil
 }
 

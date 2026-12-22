@@ -69,6 +69,20 @@ func formatHave(index int) *Message {
 	return &Message{ID: MsgHave, Payload: payload}
 }
 
+// parsePieceBlock splits a Piece message into its piece index, byte offset and
+// data without copying it into a piece buffer.
+func parsePieceBlock(msg *Message) (index, begin int, data []byte, err error) {
+	if msg.ID != MsgPiece {
+		return 0, 0, nil, fmt.Errorf("Expected Piece (ID %d), got ID %d", MsgPiece, msg.ID)
+	}
+	if len(msg.Payload) < 8 {
+		return 0, 0, nil, fmt.Errorf("Payload too short. %d < 8", len(msg.Payload))
+	}
+	index = int(binary.BigEndian.Uint32(msg.Payload[0:4]))
+	begin = int(binary.BigEndian.Uint32(msg.Payload[4:8]))
+	return index, begin, msg.Payload[8:], nil
+}
+
 // parsePiece parses a Piece message and copies its payload into a buffer
 func parsePiece(index int, buf []byte, msg *Message) (int, error) {
 	if msg.ID != MsgPiece {
@@ -134,13 +148,25 @@ func (m *Message) Serialize() []byte {
 }
 
 func sendMessage(c *PeerConnection, msg []byte) error {
-	_, err := c.Conn.Write(msg)
-
-	if err != nil {
-		return err
+	// Writes come from both the session goroutine (unchoke/have) and the
+	// download goroutine (requests); without this lock their messages can
+	// interleave on the wire and corrupt the stream.
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	for len(msg) > 0 {
+		n, err := c.Conn.Write(msg)
+		if err != nil {
+			return err
+		}
+		msg = msg[n:]
 	}
 	return nil
 }
+
+// MaxMessageSize is the largest peer message we are willing to read. Blocks
+// are 16 KiB and extension messages are small, so anything beyond this is
+// either a protocol error or an attempt to exhaust memory.
+const MaxMessageSize = 1 << 20
 
 // readMessage parses a message from a stream. Returns 'nil' on keep-alive message
 func readMessage(c *PeerConnection) (*Message, error) {
@@ -154,6 +180,9 @@ func readMessage(c *PeerConnection) (*Message, error) {
 	// keep-alive message
 	if length == 0 {
 		return nil, nil
+	}
+	if length > MaxMessageSize {
+		return nil, fmt.Errorf("Message length %d exceeds maximum", length)
 	}
 
 	messageBuf := make([]byte, length)
